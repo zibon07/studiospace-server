@@ -163,6 +163,167 @@ async function run() {
         res.status(500).send({ message: "Server error" });
     });
 
+    // ---------- BOOKINGS ----------
+    const TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
+    const toMin = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3));
+
+    // Challenge 2: is there a Confirmed booking overlapping this slot?
+    const findClash = (
+        studioId: ObjectId,
+        date: string,
+        startTime: string,
+        endTime: string,
+        excludeId?: ObjectId
+    ) =>
+        bookings.findOne({
+            studioId,
+            date,
+            status: "Confirmed",
+            startTime: { $lt: endTime },
+            endTime: { $gt: startTime },
+            ...(excludeId ? { _id: { $ne: excludeId } } : {}),
+        });
+
+    // CREATE a booking request
+    app.post("/api/bookings", async (req, res) => {
+        const { studioId, date, startTime, endTime, userName, userEmail } = req.body;
+
+        if (!studioId || !date || !startTime || !endTime || !userEmail) {
+            return res.status(400).send({ message: "Please fill in all booking details" });
+        }
+        if (!ObjectId.isValid(studioId)) {
+            return res.status(400).send({ message: "Invalid studio id" });
+        }
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !TIME.test(startTime) || !TIME.test(endTime)) {
+            return res.status(400).send({ message: "Invalid date or time" });
+        }
+        if (date < new Date().toISOString().slice(0, 10)) {
+            return res.status(400).send({ message: "Please choose today or a future date" });
+        }
+        const minutes = toMin(endTime) - toMin(startTime);
+        if (minutes < 60) {
+            return res
+                .status(400)
+                .send({ message: "Minimum booking is 1 hour and the end time must be after the start time" });
+        }
+
+        const studio = await studios.findOne({ _id: new ObjectId(studioId) });
+        if (!studio) return res.status(404).send({ message: "Studio not found" });
+        if (studio.ownerEmail === userEmail) {
+            return res.status(400).send({ message: "You can't book your own studio" });
+        }
+
+        const clash = await findClash(studio._id, date, startTime, endTime);
+        if (clash) {
+            return res.status(409).send({
+                message: `This studio is already booked from ${clash.startTime} to ${clash.endTime} on that date. Please choose a different time.`,
+            });
+        }
+
+        const hours = minutes / 60;
+        const booking = {
+            studioId: studio._id,
+            studioTitle: studio.title,
+            studioImage: studio.image,
+            studioOwnerEmail: studio.ownerEmail,
+            userName,
+            userEmail,
+            date,
+            startTime,
+            endTime,
+            hours,
+            hourlyRate: studio.hourlyRate,
+            totalPrice: hours * studio.hourlyRate,
+            securityDeposit: studio.securityDeposit,
+            status: "Pending",
+            createdAt: new Date(),
+        };
+        const result = await bookings.insertOne(booking);
+        res.status(201).send({ message: "Booking request sent", insertedId: result.insertedId });
+    });
+
+    // MY BOOKINGS (as a guest)
+    app.get("/api/my-bookings", async (req, res) => {
+        const email = req.query.email;
+        if (typeof email !== "string" || !email) {
+            return res.status(400).send({ message: "Email is required" });
+        }
+        res.send(await bookings.find({ userEmail: email }).sort({ createdAt: -1 }).toArray());
+    });
+
+    // BOOKING REQUESTS (as a host)
+    app.get("/api/host-bookings", async (req, res) => {
+        const email = req.query.email;
+        if (typeof email !== "string" || !email) {
+            return res.status(400).send({ message: "Email is required" });
+        }
+        res.send(
+            await bookings.find({ studioOwnerEmail: email }).sort({ createdAt: -1 }).toArray()
+        );
+    });
+
+    // CANCEL (guest cancels their own Pending booking)
+    app.patch("/api/bookings/:id/cancel", async (req, res) => {
+        const { id } = req.params;
+        const { email } = req.body;
+        if (!ObjectId.isValid(id)) {
+            return res.status(400).send({ message: "Invalid booking id" });
+        }
+        const result = await bookings.updateOne(
+            { _id: new ObjectId(id), userEmail: email, status: "Pending" },
+            { $set: { status: "Cancelled", updatedAt: new Date() } }
+        );
+        if (result.matchedCount === 0) {
+            return res
+                .status(400)
+                .send({ message: "Only your own pending bookings can be cancelled" });
+        }
+        res.send({ message: "Booking cancelled" });
+    });
+
+    // HOST changes the status: Confirm, Complete or Cancel
+    app.patch("/api/bookings/:id/status", async (req, res) => {
+        const { id } = req.params;
+        const { status, email } = req.body;
+        if (!ObjectId.isValid(id)) {
+            return res.status(400).send({ message: "Invalid booking id" });
+        }
+
+        const booking = await bookings.findOne({
+            _id: new ObjectId(id),
+            studioOwnerEmail: email,
+        });
+        if (!booking) return res.status(404).send({ message: "Booking not found" });
+
+        const allowed: Record<string, string[]> = {
+            Pending: ["Confirmed", "Cancelled"],
+            Confirmed: ["Completed", "Cancelled"],
+        };
+        if (!(allowed[booking.status] ?? []).includes(status)) {
+            return res
+                .status(400)
+                .send({ message: `A ${booking.status} booking can't be changed to ${status}` });
+        }
+
+        if (status === "Confirmed") {
+            const clash = await findClash(
+                booking.studioId,
+                booking.date,
+                booking.startTime,
+                booking.endTime,
+                booking._id
+            );
+            if (clash) {
+                return res.status(409).send({
+                    message: "Another confirmed booking already uses this time slot",
+                });
+            }
+        }
+
+        await bookings.updateOne({ _id: booking._id }, { $set: { status, updatedAt: new Date() } });
+        res.send({ message: `Booking ${status.toLowerCase()}` });
+    });
+
     console.log("MongoDB connected");
 }
 run().catch(console.error);
