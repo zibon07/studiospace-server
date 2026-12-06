@@ -3,34 +3,28 @@ import express from "express";
 import cors from "cors";
 import cookieParser from "cookie-parser";
 import jwt from "jsonwebtoken";
-import { MongoClient, ObjectId, type Sort } from "mongodb";
+import { MongoClient, ObjectId } from "mongodb";
 import { betterAuth } from "better-auth";
 import { toNodeHandler, fromNodeHeaders } from "better-auth/node";
 import { mongodbAdapter } from "@better-auth/mongo-adapter";
 
-// lets us use req.user in TypeScript
-declare global {
-    namespace Express {
-        interface Request {
-            user?: { email: string; name: string };
-        }
-    }
-}
-
 const app = express();
-const client = new MongoClient(process.env.MONGODB_URI!);
+const client = new MongoClient(process.env.MONGODB_URI);
 const db = client.db("studiospace");
+
+// Connect BEFORE betterAuth() so it can create its indexes
+await client.connect();
 
 export const auth = betterAuth({
     database: mongodbAdapter(db, { client }),
     baseURL: process.env.BETTER_AUTH_URL,
     secret: process.env.BETTER_AUTH_SECRET,
-    trustedOrigins: [process.env.CLIENT_URL!],
+    trustedOrigins: [process.env.CLIENT_URL],
     emailAndPassword: { enabled: true, minPasswordLength: 6, autoSignIn: false },
     socialProviders: {
         google: {
-            clientId: process.env.GOOGLE_CLIENT_ID!,
-            clientSecret: process.env.GOOGLE_CLIENT_SECRET!,
+            clientId: process.env.GOOGLE_CLIENT_ID,
+            clientSecret: process.env.GOOGLE_CLIENT_SECRET,
         },
     },
 });
@@ -50,7 +44,7 @@ const JWT_COOKIE = "token";
 const cookieOptions = {
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
-    sameSite: "lax" as const,
+    sameSite: "lax",
 };
 
 // Issue a JWT cookie, but only to someone with a valid Better Auth session
@@ -62,7 +56,7 @@ app.post("/api/jwt", async (req, res) => {
 
     const token = jwt.sign(
         { email: session.user.email, name: session.user.name },
-        process.env.JWT_SECRET!,
+        process.env.JWT_SECRET,
         { expiresIn: "1h" }
     );
     res.cookie(JWT_COOKIE, token, { ...cookieOptions, maxAge: 60 * 60 * 1000 });
@@ -75,16 +69,13 @@ app.post("/api/jwt/logout", (_req, res) => {
 });
 
 // Reads the cookie, verifies the signature and sets req.user
-const verifyToken: express.RequestHandler = (req, res, next) => {
+const verifyToken = (req, res, next) => {
     const token = req.cookies?.[JWT_COOKIE];
     if (!token) {
         return res.status(401).send({ message: "Unauthorized: please log in" });
     }
     try {
-        const payload = jwt.verify(token, process.env.JWT_SECRET!) as {
-            email: string;
-            name: string;
-        };
+        const payload = jwt.verify(token, process.env.JWT_SECRET);
         req.user = { email: payload.email, name: payload.name };
         next();
     } catch {
@@ -93,18 +84,17 @@ const verifyToken: express.RequestHandler = (req, res, next) => {
 };
 
 async function run() {
-    await client.connect();
     const studios = db.collection("studios");
     const bookings = db.collection("bookings");
 
-    const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
     // ---------- STUDIOS ----------
 
     // LIST (public): filters, search, sort, limit
     app.get("/api/studios", async (req, res) => {
         const { category, search, sort, limit } = req.query;
-        const filter: Record<string, unknown> = {};
+        const filter = {};
 
         if (typeof category === "string" && category) filter.category = category;
         if (typeof search === "string" && search.trim()) {
@@ -112,8 +102,8 @@ async function run() {
             filter.$or = [{ title: regex }, { location: regex }];
         }
 
-        const newestSort: Sort = { createdAt: -1 };
-        const sortMap: Record<string, Sort> = {
+        const newestSort = { createdAt: -1 };
+        const sortMap = {
             newest: newestSort,
             "price-low": { hourlyRate: 1 },
             "price-high": { hourlyRate: -1 },
@@ -132,7 +122,7 @@ async function run() {
     app.get("/api/my-studios", verifyToken, async (req, res) => {
         res.send(
             await studios
-                .find({ ownerEmail: req.user!.email })
+                .find({ ownerEmail: req.user.email })
                 .sort({ createdAt: -1 })
                 .toArray()
         );
@@ -171,8 +161,8 @@ async function run() {
             image: b.image,
             amenities: Array.isArray(b.amenities) ? b.amenities : [],
             overview: b.overview,
-            ownerName: req.user!.name, // from the token, never from the body
-            ownerEmail: req.user!.email,
+            ownerName: req.user.name, // from the token, never from the body
+            ownerEmail: req.user.email,
             rating: 0,
             reviews: [],
             createdAt: new Date(),
@@ -189,7 +179,7 @@ async function run() {
         }
         const studio = await studios.findOne({ _id: new ObjectId(id) });
         if (!studio) return res.status(404).send({ message: "Studio not found" });
-        if (studio.ownerEmail !== req.user!.email) {
+        if (studio.ownerEmail !== req.user.email) {
             return res
                 .status(403)
                 .send({ message: "Forbidden: you can only edit your own studios" });
@@ -224,7 +214,7 @@ async function run() {
         }
         const studio = await studios.findOne({ _id: new ObjectId(id) });
         if (!studio) return res.status(404).send({ message: "Studio not found" });
-        if (studio.ownerEmail !== req.user!.email) {
+        if (studio.ownerEmail !== req.user.email) {
             return res
                 .status(403)
                 .send({ message: "Forbidden: you can only delete your own studios" });
@@ -236,16 +226,10 @@ async function run() {
 
     // ---------- BOOKINGS ----------
     const TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
-    const toMin = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3));
+    const toMin = (t) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3));
 
     // Challenge 2: is there a Confirmed booking overlapping this slot?
-    const findClash = (
-        studioId: ObjectId,
-        date: string,
-        startTime: string,
-        endTime: string,
-        excludeId?: ObjectId
-    ) =>
+    const findClash = (studioId, date, startTime, endTime, excludeId) =>
         bookings.findOne({
             studioId,
             date,
@@ -280,7 +264,7 @@ async function run() {
 
         const studio = await studios.findOne({ _id: new ObjectId(studioId) });
         if (!studio) return res.status(404).send({ message: "Studio not found" });
-        if (studio.ownerEmail === req.user!.email) {
+        if (studio.ownerEmail === req.user.email) {
             return res.status(400).send({ message: "You can't book your own studio" });
         }
 
@@ -297,8 +281,8 @@ async function run() {
             studioTitle: studio.title,
             studioImage: studio.image,
             studioOwnerEmail: studio.ownerEmail,
-            userName: req.user!.name, // from the token
-            userEmail: req.user!.email,
+            userName: req.user.name, // from the token
+            userEmail: req.user.email,
             date,
             startTime,
             endTime,
@@ -317,7 +301,7 @@ async function run() {
     app.get("/api/my-bookings", verifyToken, async (req, res) => {
         res.send(
             await bookings
-                .find({ userEmail: req.user!.email })
+                .find({ userEmail: req.user.email })
                 .sort({ createdAt: -1 })
                 .toArray()
         );
@@ -327,7 +311,7 @@ async function run() {
     app.get("/api/host-bookings", verifyToken, async (req, res) => {
         res.send(
             await bookings
-                .find({ studioOwnerEmail: req.user!.email })
+                .find({ studioOwnerEmail: req.user.email })
                 .sort({ createdAt: -1 })
                 .toArray()
         );
@@ -340,7 +324,7 @@ async function run() {
             return res.status(400).send({ message: "Invalid booking id" });
         }
         const result = await bookings.updateOne(
-            { _id: new ObjectId(id), userEmail: req.user!.email, status: "Pending" },
+            { _id: new ObjectId(id), userEmail: req.user.email, status: "Pending" },
             { $set: { status: "Cancelled", updatedAt: new Date() } }
         );
         if (result.matchedCount === 0) {
@@ -361,11 +345,11 @@ async function run() {
 
         const booking = await bookings.findOne({
             _id: new ObjectId(id),
-            studioOwnerEmail: req.user!.email,
+            studioOwnerEmail: req.user.email,
         });
         if (!booking) return res.status(404).send({ message: "Booking not found" });
 
-        const allowed: Record<string, string[]> = {
+        const allowed = {
             Pending: ["Confirmed", "Cancelled"],
             Confirmed: ["Completed", "Cancelled"],
         };
@@ -398,12 +382,10 @@ async function run() {
     });
 
     // Fallback error handler (keeps the server from leaking stack traces)
-    app.use(
-        (err: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-            console.error(err);
-            res.status(500).send({ message: "Server error" });
-        }
-    );
+    app.use((err, _req, res, _next) => {
+        console.error(err);
+        res.status(500).send({ message: "Server error" });
+    });
 
     console.log("MongoDB connected");
 }
@@ -412,3 +394,5 @@ run().catch(console.error);
 app.listen(process.env.PORT || 5000, () => {
     console.log(`Server running on port ${process.env.PORT || 5000}`);
 });
+
+export default app;
