@@ -39,6 +39,8 @@ app.use(cookieParser());
 
 app.get("/", (_req, res) => res.send("StudioSpace API running"));
 
+app.get("/api/health", (_req, res) => res.send({ status: "ok" }));
+
 // ---------- JWT (Challenge 1) ----------
 const JWT_COOKIE = "token";
 const cookieOptions = {
